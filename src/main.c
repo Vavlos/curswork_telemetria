@@ -2,7 +2,6 @@
 #include <libopencm3/stm32/gpio.h>
 #include <libopencm3/stm32/usart.h>
 #include <libopencm3/stm32/i2c.h>
-#include <libopencm3/stm32/spi.h>
 #include <libopencm3/cm3/nvic.h>
 
 #include <stdio.h>
@@ -20,8 +19,10 @@
 #define E32_M1_PIN    GPIO4   /* PB4 */
 #define E32_AUX_PORT  GPIOE
 #define E32_AUX_PIN   GPIO0   /* PE0 */
+#define E32_STARTUP_DELAY_MS 1000u
+#define E32_CONFIG_MODE_SETTLE_MS 20u
 
-/* SPI принимает кадры A5, UART — A5 и A6. */
+/* Форматы телеметрии A5 и A6. */
 #define FRAME_SYNC  0xA5u
 #define FLAG_Z      0x80u
 #define FRAME_LEN   9u
@@ -33,45 +34,7 @@
 #define TELEMETRY_MAX_PAYLOAD 48u
 #define TELEMETRY_MAX_FRAME (TELEMETRY_HEADER_SIZE + TELEMETRY_MAX_PAYLOAD + 1u)
 
-#define SPI_BUF_SIZE 96
-static volatile char     spi_buf[SPI_BUF_SIZE];
-static volatile uint16_t spi_len = 0;
-
-void spi1_isr(void)
-{
-    if (SPI_SR(SPI1) & SPI_SR_RXNE) {
-        char c = (char)(spi_read(SPI1) & 0xFF);
-        if (spi_len < SPI_BUF_SIZE - 1)
-            spi_buf[spi_len++] = c;
-    }
-    /* Переполнение: кадр испорчен, накапливаем заново */
-    if (SPI_SR(SPI1) & SPI_SR_OVR) {
-        (void)spi_read(SPI1);   /* чтение DR, затем SR — сброс OVR */
-        spi_len = 0;
-    }
-}
-
-static void spi_slave_setup(void)
-{
-    rcc_periph_clock_enable(RCC_SPI1);
-
-    /* SPI1, AF5: PA4 NSS, PA5 SCK, PA6 MISO, PA7 MOSI. */
-    gpio_mode_setup(GPIOA, GPIO_MODE_AF, GPIO_PUPD_NONE,
-                    GPIO4 | GPIO5 | GPIO6 | GPIO7);
-    gpio_set_output_options(GPIOA, GPIO_OTYPE_PP, GPIO_OSPEED_50MHZ, GPIO6);
-    gpio_set_af(GPIOA, GPIO_AF5, GPIO4 | GPIO5 | GPIO6 | GPIO7);
-
-    /* Ведомое устройство с аппаратным NSS, SPI mode 0, MSB first. */
-    SPI_CR1(SPI1) = SPI_CR1_CPHA_CLK_TRANSITION_1 |
-                    SPI_CR1_CPOL_CLK_TO_0_WHEN_IDLE |
-                    SPI_CR1_MSBFIRST;
-    SPI_CR2(SPI1) |= SPI_CR2_RXNEIE;
-
-    nvic_enable_irq(NVIC_SPI1_IRQ);
-    spi_enable(SPI1);
-}
-
-/* CRC-8, полином 0x07, начальное значение 0 — как на мастере */
+/* CRC-8, полином 0x07, начальное значение 0. */
 static uint8_t crc8(const uint8_t *d, uint8_t n)
 {
     uint8_t c = 0;
@@ -108,8 +71,6 @@ void usart2_isr(void)
         last_rx_ms = now;
     }
 }
-
-static bool g_radio_ok;
 
 static void lcd_show_two(const char *l0, const char *l1)
 {
@@ -338,6 +299,20 @@ static int e32_apply_mode(void)
     return 0;
 }
 
+static int e32_enter_config_mode(void)
+{
+    if (e32_wait_aux_high(1000) < 0)
+        return -1;
+
+    gpio_set(E32_M0_PORT, E32_M0_PIN);
+    gpio_set(E32_M1_PORT, E32_M1_PIN);
+    delay_ms(E32_CONFIG_MODE_SETTLE_MS);
+    if (e32_wait_aux_high(1000) < 0)
+        return -1;
+    delay_ms(2);
+    return 0;
+}
+
 /* Длительность изменения AUX в мс или -1, если уровень не изменился. */
 static int e32_trace_aux(uint32_t window_ms)
 {
@@ -368,10 +343,7 @@ static int e32_alive_by_aux(void)
     if (e32_wait_aux_high(1000) < 0)
         return -3;
 
-    gpio_set(E32_M0_PORT, E32_M0_PIN);
-    gpio_set(E32_M1_PORT, E32_M1_PIN);
-    delay_ms(2);
-    return e32_wait_aux_high(1000) < 0 ? -3 : 0;
+    return e32_enter_config_mode() < 0 ? -3 : 0;
 }
 
 /* C3 запрашивает версию E32 в режиме настройки. */
@@ -532,11 +504,8 @@ static void e32_diag_screen(void)
     }
     e32_wait_aux_high(1000);
 
-    /* C3 работает при M0=M1=1. */
-    gpio_set(E32_M0_PORT, E32_M0_PIN);
-    gpio_set(E32_M1_PORT, E32_M1_PIN);
-    e32_wait_aux_high(1000);
-    delay_ms(2);
+    if (e32_enter_config_mode() < 0)
+        goto done;
 
     while (usart_get_flag(USART2, USART_SR_RXNE))
         usart_recv(USART2);
@@ -625,14 +594,14 @@ int main(void)
     delay_setup();
     usart_setup();
     i2c_setup();
-    spi_slave_setup();
 
+    delay_ms(E32_STARTUP_DELAY_MS);
     e32_wait_aux_high(2000);
 
     uint8_t addr = i2c_find_lcd_address();
     lcd_set_address(addr);
     lcd_init();
-    lcd_show_two("BOOT", "spi-tlm v2");
+    lcd_show_two("BOOT", "radio-tlm v2");
 
     int module_ok = -1;
     int aux_err = -1;
@@ -652,7 +621,7 @@ int main(void)
         lcd_show_two("E32 OK", "cfg air...");
         struct e32_config_reply reply;
         enum e32_config_result cfg_result = e32_set_air_19k2(&reply);
-        g_radio_ok = e32_apply_mode() == 0;
+        bool mode_ok = e32_apply_mode() == 0;
         char read_status[17];
         const char *status;
         switch (cfg_result) {
@@ -667,7 +636,7 @@ int main(void)
             }
             break;
         case E32_CONFIG_VERIFY_FAILED: status = "CFG VERIFY ERR"; break;
-        default: status = g_radio_ok ? "air 19.2k" : "MODE AUX LOW"; break;
+        default: status = mode_ok ? "air 19.2k" : "MODE AUX LOW"; break;
         }
         lcd_show_two("E32 OK", status);
     }
@@ -682,28 +651,6 @@ int main(void)
     }
 
     while (1) {
-        /* Высокий NSS означает конец передачи SPI. */
-        if (gpio_get(GPIOA, GPIO4) && spi_len > 0) {
-            uint8_t buf[SPI_BUF_SIZE];
-            nvic_disable_irq(NVIC_SPI1_IRQ);
-            uint16_t len = spi_len;
-            memcpy(buf, (const char *)spi_buf, len);
-            spi_len = 0;
-            nvic_enable_irq(NVIC_SPI1_IRQ);
-
-            for (uint16_t i = 0; i + FRAME_LEN <= len; i++) {
-                if (buf[i] != FRAME_SYNC)
-                    continue;
-                if (crc8(&buf[i], FRAME_LEN - 1) != buf[i + FRAME_LEN - 1])
-                    continue;
-
-                if (g_radio_ok)
-                    radio_send(&buf[i], FRAME_LEN);
-                encoder_frame_handle(buf[i + 1], &buf[i + 2]);
-                i += FRAME_LEN - 1;
-            }
-        }
-
         radio_receive();
     }
 }
